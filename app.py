@@ -7,7 +7,6 @@ from sklearn.decomposition import PCA
 import time
 
 app = Flask(__name__)
-
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
 
 # Initialize circular buffers
@@ -52,33 +51,28 @@ def receive_data():
     add_to_buffer(parsed_data)
     
     # Process data and emit via WebSocket
-    processed = process_sensor_data()
+    combined_signal = process_combined_signal()
     
-    # Create data packet with additional metadata
+    # Create data packet
     data_packet = {
         'timestamp': parsed_data['timestamp'],
-        'sensor1_x': float(processed.get('sensor1', 0)),
-        'sensor2_x': float(processed.get('sensor2', 0)),
-        'sensor3_x': float(processed.get('sensor3', 0)),
+        'breathing_signal': float(combined_signal),
         'server_time': time.time() * 1000,  # Current server time in ms
         'data_points': len(data_buffer['timestamps']),
         'connected_clients': connected_clients
     }
     
-    # Emit to all connected clients
     socketio.emit('sensor_data', data_packet)
     
-    return jsonify({"status": "Data received", "processed": processed}), 200
+    return jsonify({"status": "Data received", "breathing_signal": combined_signal}), 200
 
 def parse_sensor_data(raw_data):
     required_keys = ['sensor1', 'sensor2', 'sensor3', 'timestamp']
     if not all(key in raw_data for key in required_keys):
         return None
-    
     for sensor in ['sensor1', 'sensor2', 'sensor3']:
         if not all(axis in raw_data[sensor] for axis in ['x', 'y', 'z']):
             return None
-    
     return {
         'timestamp': raw_data['timestamp'],
         'sensor1': [raw_data['sensor1']['x'], raw_data['sensor1']['y'], raw_data['sensor1']['z']],
@@ -94,7 +88,6 @@ def preprocess_data(sensor_values):
 def add_to_buffer(parsed_data):
     with data_lock:
         data_buffer['timestamps'].append(parsed_data['timestamp'])
-        
         for sensor in ['sensor1', 'sensor2', 'sensor3']:
             processed = preprocess_data(parsed_data[sensor])
             data_buffer[f'{sensor}_x'].append(processed[0])
@@ -103,59 +96,56 @@ def add_to_buffer(parsed_data):
 
 def apply_pca(sensor_data):
     """Apply PCA to 3-axis data to get magnitude values"""
-    if len(sensor_data) < 2:  # PCA requires at least 2 samples
+    if len(sensor_data) < 2:
         return np.zeros(len(sensor_data))
     pca_result = pca.fit_transform(sensor_data)
     return np.abs(pca_result.flatten())
 
 def apply_ema(new_value, previous_value, alpha=ema_alpha):
-    """Apply Exponential Moving Average smoothing"""
+    """Exponential Moving Average smoothing"""
     return alpha * new_value + (1 - alpha) * previous_value
 
-def process_sensor_data():
-    """Main processing function for all 3 sensors"""
-    processed_data = {}
+def process_combined_signal():
+    """Process all 3 sensors, combine into single breathing signal"""
+    individual_signals = []
     
     with data_lock:
         for i in range(1, 4):
-            # Get recent data for this sensor
-            x_data = list(data_buffer[f'sensor{i}_x'])[-50:]  # Last 50 samples
+            x_data = list(data_buffer[f'sensor{i}_x'])[-50:]
             y_data = list(data_buffer[f'sensor{i}_y'])[-50:]
             z_data = list(data_buffer[f'sensor{i}_z'])[-50:]
             
-            if len(x_data) < 10:  # Not enough data
-                processed_data[f'sensor{i}'] = ema_values[f'sensor{i}']
+            if len(x_data) < 10:
+                individual_signals.append(ema_values[f'sensor{i}'])
                 continue
             
-            # Combine into 3D array for PCA
             sensor_3d = np.column_stack((x_data, y_data, z_data))
-            
-            # Apply PCA to get magnitude
-            pca_magnitude = apply_pca(sensor_3d)[-1]  # Get latest value
-            
-            # Apply EMA smoothing
+            pca_magnitude = apply_pca(sensor_3d)[-1]
             ema_values[f'sensor{i}'] = apply_ema(pca_magnitude, ema_values[f'sensor{i}'])
-            processed_data[f'sensor{i}'] = ema_values[f'sensor{i}']
+            individual_signals.append(ema_values[f'sensor{i}'])
     
-    return processed_data
+    # Combine three sensors using RMS
+    combined_signal = np.sqrt(np.mean(np.square(individual_signals)))
+    return combined_signal
 
-# WebSocket event handlers
+# WebSocket handlers
 @socketio.on('connect')
 def handle_connect():
     global connected_clients
     connected_clients += 1
     print(f'Client connected. Total clients: {connected_clients}')
-    
-    # Send current buffer data to newly connected client
     with data_lock:
         if len(data_buffer['timestamps']) > 0:
-            # Send last 100 data points for initial chart rendering
             recent_data = {
                 'type': 'initial_data',
                 'timestamps': list(data_buffer['timestamps'])[-100:],
-                'sensor1': list(data_buffer['sensor1_x'])[-100:],
-                'sensor2': list(data_buffer['sensor2_x'])[-100:],
-                'sensor3': list(data_buffer['sensor3_x'])[-100:]
+                'breathing_signal': [
+                    np.sqrt(np.mean(np.square([
+                        data_buffer['sensor1_x'][i],
+                        data_buffer['sensor2_x'][i],
+                        data_buffer['sensor3_x'][i]
+                    ]))) for i in range(-100, 0)
+                ]
             }
             emit('initial_data', recent_data)
 
@@ -167,7 +157,6 @@ def handle_disconnect():
 
 @socketio.on('client_ready')
 def handle_client_ready():
-    print('Client reported ready state')
     emit('server_status', {
         'status': 'ready',
         'connected_clients': connected_clients,
@@ -176,13 +165,17 @@ def handle_client_ready():
 
 @socketio.on('request_data')
 def handle_data_request():
-    """Send current data buffer on client request"""
     with data_lock:
+        combined = [
+            np.sqrt(np.mean(np.square([
+                data_buffer['sensor1_x'][i],
+                data_buffer['sensor2_x'][i],
+                data_buffer['sensor3_x'][i]
+            ]))) for i in range(len(data_buffer['timestamps']))
+        ]
         emit('bulk_data', {
             'timestamps': list(data_buffer['timestamps']),
-            'sensor1': list(data_buffer['sensor1_x']),
-            'sensor2': list(data_buffer['sensor2_x']),
-            'sensor3': list(data_buffer['sensor3_x'])
+            'breathing_signal': combined
         })
 
 @app.errorhandler(404)
